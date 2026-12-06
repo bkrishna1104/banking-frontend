@@ -1,0 +1,26 @@
+{{- if .Values.autoscaling.enabled }}
+# Optional (autoscaling.enabled). Requires metrics-server in the cluster.
+# NOTE for H2 services: each replica has its OWN in-memory database, so data written through one
+# Pod is invisible to the others. Keep 1 replica for demos that register customers.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "banking.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "banking.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "banking.fullname" . }}
+  minReplicas: {{ .Values.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.autoscaling.targetCPUUtilizationPercentage }}
+{{- end }}

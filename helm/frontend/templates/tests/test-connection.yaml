@@ -1,0 +1,44 @@
+{{- if .Values.tests.enabled }}
+# `helm test <release> -n banking-dev` runs this Pod. It calls the Service through its
+# Kubernetes DNS name, proving Service -> Endpoints -> Pod wiring and DNS resolution.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "banking.fullname" . }}-test-connection
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "banking.labels" . | nindent 4 }}
+    techvantage.io/helm-test: "true"
+  annotations:
+    "helm.sh/hook": test
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 100
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: curl
+      image: {{ .Values.tests.image | quote }}
+      command:
+        - sh
+        - -c
+        - >-
+          curl -fsS --retry 5 --retry-delay 3 --retry-all-errors --max-time 10
+          http://{{ include "banking.fullname" . }}:{{ .Values.service.port }}{{ .Values.tests.path }}
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      resources:
+        requests:
+          cpu: 10m
+          memory: 16Mi
+        limits:
+          cpu: 100m
+          memory: 32Mi
+{{- end }}

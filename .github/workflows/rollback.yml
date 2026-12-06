@@ -1,0 +1,105 @@
+# =====================================================================================
+# TechVantageSolutions Banking - Banking Frontend - MANUAL Helm rollback (DEV)
+# Actions > "frontend rollback" > Run workflow. Leave "revision" empty to return to the
+# revision before the current one. Uses the same OIDC role, environment and concurrency
+# group as the CI/CD deploy job, so it can never run in parallel with a deployment.
+# =====================================================================================
+name: frontend rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Helm revision to roll back to (empty = previous revision)
+        type: string
+        required: false
+      reason:
+        description: Reason (recorded in the job summary)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  APP_NAME: frontend
+  K8S_NAMESPACE: banking-dev
+  HELM_RELEASE: frontend
+  AWS_REGION: ${{ vars.BANKING_AWS_REGION || 'ap-south-1' }}
+  EKS_CLUSTER_NAME: ${{ vars.BANKING_EKS_CLUSTER || 'banking-training-eks' }}
+  HELM_VERSION: v3.16.4
+  KUBECTL_VERSION: v1.31.4
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+jobs:
+  rollback:
+    name: Helm rollback
+    runs-on: ${{ vars.BANKING_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 15
+    environment:
+      name: dev
+    concurrency:
+      group: banking-dev-frontend
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout (smoke test script)
+        uses: actions/checkout@v4
+
+      - name: AWS authentication (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          role-session-name: gha-rollback-${{ github.event.repository.name }}-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Install kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: ${{ env.KUBECTL_VERSION }}
+
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: ${{ env.HELM_VERSION }}
+
+      - name: Temporary kubeconfig
+        run: |
+          umask 077
+          aws eks update-kubeconfig --name "${EKS_CLUSTER_NAME}" --region "${AWS_REGION}" \
+            --kubeconfig "${RUNNER_TEMP}/kubeconfig" --alias banking-dev
+          echo "KUBECONFIG=${RUNNER_TEMP}/kubeconfig" >> "${GITHUB_ENV}"
+
+      - name: Roll back
+        env:
+          TARGET_REVISION: ${{ inputs.revision }}
+          REASON: ${{ inputs.reason }}
+        run: |
+          helm history "${HELM_RELEASE}" -n "${K8S_NAMESPACE}" --max 10
+          CURRENT="$(helm history "${HELM_RELEASE}" -n "${K8S_NAMESPACE}" --max 1 -o json | jq -r '.[0].revision')"
+          if [[ -z "${TARGET_REVISION}" ]]; then
+            TARGET_REVISION=$((CURRENT - 1))
+          fi
+          [[ "${TARGET_REVISION}" =~ ^[0-9]+$ && "${TARGET_REVISION}" -ge 1 ]] \
+            || { echo "::error::Invalid target revision '${TARGET_REVISION}'"; exit 1; }
+          echo "Rolling back ${HELM_RELEASE} from revision ${CURRENT} to ${TARGET_REVISION}"
+          helm rollback "${HELM_RELEASE}" "${TARGET_REVISION}" -n "${K8S_NAMESPACE}" --wait --timeout 5m
+          kubectl -n "${K8S_NAMESPACE}" rollout status "deployment/${APP_NAME}" --timeout=300s
+          {
+            echo "## Rollback of ${HELM_RELEASE}"
+            echo "- From revision ${CURRENT} to ${TARGET_REVISION} by @${GITHUB_ACTOR}"
+            echo "- Reason: ${REASON}"
+            echo "- Running image: \`$(kubectl -n "${K8S_NAMESPACE}" get deploy "${APP_NAME}" -o jsonpath='{.spec.template.spec.containers[0].image}' | sed 's#.*/##')\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Smoke test
+        run: bash scripts/smoke-test.sh --app "${APP_NAME}" --namespace "${K8S_NAMESPACE}"
+
+      - name: Cleanup
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/kubeconfig"

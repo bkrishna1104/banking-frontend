@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "banking.fullname" . }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "banking.labels" . | nindent 4 }}
+data:
+  # Non-secret runtime configuration, injected into the container with envFrom.
+  # NEVER put passwords or tokens here - ConfigMaps are not encrypted and are readable by
+  # anyone with "get configmaps" in the namespace. Use Secrets / AWS Secrets Manager instead.
+  {{- range $key, $value := .Values.config }}
+  {{ $key }}: {{ tpl (toString $value) $ | quote }}
+  {{- end }}
+  {{- if .Values.build.number }}
+  {{ .Values.build.numberEnvVar }}: {{ .Values.build.number | toString | quote }}
+  {{- end }}
+  {{- if .Values.build.gitCommit }}
+  {{ .Values.build.gitCommitEnvVar }}: {{ .Values.build.gitCommit | toString | quote }}
+  {{- end }}

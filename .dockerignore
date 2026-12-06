@@ -1,0 +1,17 @@
+.git
+.github
+.gitignore
+.idea
+.vscode
+node_modules
+dist
+coverage
+reports
+.npm-cache
+helm
+scripts
+*.md
+.env
+.env.*
+**/*.pem
+**/*.key

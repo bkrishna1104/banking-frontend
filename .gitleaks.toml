@@ -1,0 +1,16 @@
+# Gitleaks configuration: default rule set + project allowlist.
+# The synthetic data contains no credentials; only generated/vendor paths are excluded.
+title = "TechVantageSolutions banking gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Generated or third-party files"
+paths = [
+  '''node_modules/''',
+  '''package-lock\.json''',
+  '''target/''',
+  '''dist/''',
+  '''coverage/''',
+]

@@ -1,0 +1,14 @@
+node_modules/
+dist/
+coverage/
+reports/
+.npm-cache/
+.idea/
+.vscode/
+.DS_Store
+.env
+.env.*
+*.pem
+*.key
+kubeconfig*
+npm-debug.log*

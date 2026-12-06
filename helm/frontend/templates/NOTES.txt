@@ -1,0 +1,23 @@
+TechVantageSolutions Banking - {{ include "banking.fullname" . }} deployed
+=====================================================================
+Release   : {{ .Release.Name }} (revision {{ .Release.Revision }})
+Namespace : {{ .Release.Namespace }}
+Image     : {{ include "banking.image" . }}
+Service   : {{ include "banking.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }} (ClusterIP only)
+
+Check the rollout:
+  kubectl -n {{ .Release.Namespace }} rollout status deployment/{{ include "banking.fullname" . }} --timeout=180s
+  kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/name={{ include "banking.name" . }}
+
+Reach it without public exposure:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "banking.fullname" . }} {{ .Values.service.port }}:{{ .Values.service.port }}
+  curl -s http://127.0.0.1:{{ .Values.service.port }}{{ .Values.tests.path }}
+
+Run the Helm test:
+  helm test {{ .Release.Name }} -n {{ .Release.Namespace }}
+
+Roll back if needed:
+  helm history {{ .Release.Name }} -n {{ .Release.Namespace }}
+  helm rollback {{ .Release.Name }} <REVISION> -n {{ .Release.Namespace }} --wait
+
+TRAINING NOTICE: synthetic data in in-memory H2 (backends) is lost whenever a Pod restarts.

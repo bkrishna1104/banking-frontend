@@ -1,0 +1,16 @@
+{{- if .Values.podDisruptionBudget.enabled }}
+# Optional (podDisruptionBudget.enabled). Only meaningful with 2+ replicas: with a single replica
+# and minAvailable: 1 a node drain would block forever.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "banking.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "banking.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.podDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "banking.selectorLabels" . | nindent 6 }}
+{{- end }}

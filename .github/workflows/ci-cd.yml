@@ -1,0 +1,492 @@
+# =====================================================================================
+# TechVantageSolutions Banking - Banking Frontend - GitHub Actions CI/CD
+#
+# Standalone workflow: all 22 pipeline steps are written out in this file.
+# The four service workflows are identical except for the `env` block (service name,
+# port, ECR repository, chart, Sonar key), the concurrency group and, for the frontend,
+# the Node.js build/test/SonarQube steps. validation/check_workflow_drift.py enforces this.
+#
+# Node.js variant: npm ci/lint/build, Vitest (JUnit XML), sonar-scanner with lcov coverage.
+#   Job 1  build-and-scan : stages 01-12  (no cloud credentials at all)
+#   Job 2  deploy         : stages 13-20  (GitHub environment "dev", OIDC -> short-lived AWS role)
+#   Job 3  notify         : stage  21     (always runs; job summary + optional Slack webhook)
+#   Stage 22 (cleanup) runs at the end of each job with `if: always()`.
+#
+# Repository / environment configuration (documentation/08-GITHUB-ACTIONS-SETUP.md):
+#   Variables : BANKING_AWS_REGION, BANKING_EKS_CLUSTER, SONAR_HOST_URL, BANKING_RUNNER (optional)
+#   Secrets   : SONAR_TOKEN (repo), AWS_DEPLOY_ROLE_ARN (environment "dev"), SLACK_WEBHOOK_URL (optional)
+# No AWS keys, passwords or account IDs are stored anywhere: AWS access uses GitHub OIDC.
+# Third-party actions are pinned to release tags; pin them to full commit SHAs in production.
+# =====================================================================================
+name: frontend CI/CD
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**/*.md']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: Push to ECR and deploy to EKS (DEV). Untick for a CI-only run.
+        type: boolean
+        default: true
+      trivy_fail_severity:
+        description: Vulnerability severities that FAIL the build
+        type: choice
+        options: [CRITICAL, 'HIGH,CRITICAL']
+        default: CRITICAL
+      run_helm_test:
+        description: Also run `helm test` (test Pod pulls curlimages/curl)
+        type: boolean
+        default: false
+      rollback_on_failure:
+        description: Roll back to the previous Helm revision when deployment validation fails
+        type: boolean
+        default: true
+      failure_simulation:
+        description: Classroom only - deliberately break the deployment to demonstrate rollback
+        type: choice
+        options: [none, bad-readiness-probe]
+        default: none
+
+# Least privilege by default; jobs widen only what they need.
+permissions:
+  contents: read
+
+# One run per branch at a time. Pull-request runs are superseded by newer pushes; main is never cancelled.
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  APP_NAME: frontend
+  APP_PORT: '8080'
+  ECR_REPOSITORY: banking/frontend
+  K8S_NAMESPACE: banking-dev
+  HELM_RELEASE: frontend
+  HELM_CHART_DIR: helm/frontend
+  SONAR_PROJECT_KEY: banking-frontend
+  REPORTS_DIR: reports
+  DOCKER_BUILDKIT: '1'
+  AWS_REGION: ${{ vars.BANKING_AWS_REGION || 'ap-south-1' }}
+  EKS_CLUSTER_NAME: ${{ vars.BANKING_EKS_CLUSTER || 'banking-training-eks' }}
+  TRIVY_FAIL_SEVERITY: ${{ inputs.trivy_fail_severity || 'CRITICAL' }}
+  RUN_HELM_TEST: ${{ inputs.run_helm_test || false }}
+  ROLLBACK_ON_FAILURE: ${{ github.event_name != 'workflow_dispatch' || inputs.rollback_on_failure }}
+  FAILURE_SIMULATION: ${{ inputs.failure_simulation || 'none' }}
+  TRIVY_VERSION: v0.70.0
+  GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks:v8.21.2
+  HELM_VERSION: v3.16.4
+  KUBECTL_VERSION: v1.31.4
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+jobs:
+  # ===================================================================================
+  build-and-scan:
+    name: Build, test and security gates
+    runs-on: ${{ vars.BANKING_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      checks: write          # JUnit results published as a check run
+    outputs:
+      image_tag: ${{ steps.identity.outputs.image_tag }}
+      app_version: ${{ steps.identity.outputs.app_version }}
+    steps:
+      - name: 01 Prepare workspace
+        run: |
+          mkdir -p "${REPORTS_DIR}"
+          echo "Runner: ${RUNNER_NAME} (${RUNNER_OS}/${RUNNER_ARCH})"
+          docker version --format 'docker {{.Server.Version}}'
+
+      - name: 02 Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0       # full history: Gitleaks scans every commit
+
+      - name: 02 Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: 02 Build identity (version, commit, immutable image tag)
+        id: identity
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          TAG="${VERSION}-${GITHUB_RUN_NUMBER}-${GITHUB_SHA::7}"
+          # <semver>-<run number>-<sha7>; "latest" is never used (ECR tags are IMMUTABLE)
+          [[ "${TAG}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?-[0-9]+-[0-9a-f]{7}$ ]] \
+            || { echo "::error::Invalid image tag '${TAG}'"; exit 1; }
+          echo "app_version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "image_tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "IMAGE_TAG=${TAG}" >> "${GITHUB_ENV}"
+          echo "APP_VERSION=${VERSION}" >> "${GITHUB_ENV}"
+          echo "### ${APP_NAME} \`${TAG}\` (commit ${GITHUB_SHA::7})" >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: 03 Build
+        run: |
+          # retry only helps with transient repository/network errors; compile errors fail fast each time
+          for attempt in 1 2; do
+            npm ci --no-audit --no-fund && break
+            [[ "${attempt}" -eq 2 ]] && exit 1
+            echo "::warning::npm ci attempt ${attempt} failed"; sleep 15
+          done
+          npm run lint
+          npm run build
+          du -sh dist
+
+      - name: 04 Unit tests
+        id: tests
+        continue-on-error: true     # publish reports first, enforce in the next step
+        run: npm run test:ci
+
+      - name: 05 Publish test reports
+        if: always()
+        uses: mikepenz/action-junit-report@v5
+        with:
+          report_paths: reports/junit.xml
+          check_name: ${{ env.APP_NAME }} unit tests
+          require_tests: true
+
+      - name: 05 Archive coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ env.APP_NAME }}
+          path: coverage/
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: 05 Enforce unit test result
+        if: steps.tests.outcome == 'failure'
+        run: |
+          echo "::error::Unit tests failed - pipeline stopped before any image is built or deployed"
+          exit 1
+
+      - name: 06 SonarQube analysis
+        uses: SonarSource/sonarqube-scan-action@v5     # reads sonar-project.properties (sources, tests, lcov)
+        with:
+          args: >
+            -Dsonar.projectKey=${{ env.SONAR_PROJECT_KEY }}
+            -Dsonar.projectVersion=${{ env.IMAGE_TAG }}
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+
+      - name: 07 Quality gate
+        uses: SonarSource/sonarqube-quality-gate-action@v1.1.0
+        timeout-minutes: 10
+        with:
+          scanMetadataReportFile: .scannerwork/report-task.txt
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+
+      - name: 08 Secret scan (Gitleaks)
+        run: |
+          CONFIG_ARG=()
+          [[ -f .gitleaks.toml ]] && CONFIG_ARG=(--config /repo/.gitleaks.toml)
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "${PWD}:/repo" "${GITLEAKS_IMAGE}" \
+            detect --source /repo "${CONFIG_ARG[@]}" --redact --no-banner \
+            --report-format json --report-path "/repo/${REPORTS_DIR}/gitleaks-report.json" --exit-code 1
+
+      - name: 09 Trivy filesystem scan - full report
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret,misconfig
+          skip-dirs: node_modules,dist,coverage
+          format: table
+          output: reports/trivy-fs-report.txt
+          exit-code: '0'
+
+      - name: 09 Trivy filesystem scan - gate
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret
+          skip-dirs: node_modules,dist,coverage
+          severity: ${{ env.TRIVY_FAIL_SEVERITY }}
+          ignore-unfixed: true
+          exit-code: '1'
+
+      - name: 10 Docker build
+        run: |
+          docker build --pull \
+            --build-arg APP_VERSION="${APP_VERSION}" \
+            --build-arg GIT_COMMIT="${GITHUB_SHA}" \
+            --build-arg BUILD_NUMBER="${GITHUB_RUN_NUMBER}" \
+            --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --label "io.techvantage.github.run=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            -t "${APP_NAME}:${IMAGE_TAG}" .
+          docker image inspect "${APP_NAME}:${IMAGE_TAG}" --format 'size={{.Size}} user={{.Config.User}}'
+
+      - name: 11 Tag image
+        run: |
+          # secondary local tag with the FULL commit SHA for traceability
+          docker tag "${APP_NAME}:${IMAGE_TAG}" "${APP_NAME}:git-${GITHUB_SHA}"
+          docker image ls "${APP_NAME}"
+
+      - name: 12 Trivy image scan - full report
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          scan-type: image
+          image-ref: ${{ env.APP_NAME }}:${{ env.IMAGE_TAG }}
+          format: table
+          output: reports/trivy-image-report.txt
+          exit-code: '0'
+
+      - name: 12 Trivy image scan - gate
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          scan-type: image
+          image-ref: ${{ env.APP_NAME }}:${{ env.IMAGE_TAG }}
+          severity: ${{ env.TRIVY_FAIL_SEVERITY }}
+          ignore-unfixed: true
+          exit-code: '1'
+
+      - name: Archive security reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-reports-${{ env.APP_NAME }}
+          path: reports/
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Hand image to the deploy job
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.deploy)
+        run: docker save "${APP_NAME}:${IMAGE_TAG}" | gzip > "${RUNNER_TEMP}/image.tar.gz"
+
+      - name: Upload image artifact
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.deploy)
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-${{ env.APP_NAME }}
+          path: ${{ runner.temp }}/image.tar.gz
+          retention-days: 1
+          compression-level: 0
+
+      - name: 22 Cleanup
+        if: always()
+        run: |
+          docker image rm -f "${APP_NAME}:${IMAGE_TAG:-none}" "${APP_NAME}:git-${GITHUB_SHA}" >/dev/null 2>&1 || true
+          rm -f "${RUNNER_TEMP}/image.tar.gz"
+
+  # ===================================================================================
+  deploy:
+    name: Publish and deploy to DEV
+    needs: build-and-scan
+    # main branch pushes deploy automatically; manual runs deploy when the "deploy" input is ticked
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.deploy)
+    runs-on: ${{ vars.BANKING_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    environment:
+      name: dev               # protection rules + scoped secrets; OIDC subject "repo:<org>/<repo>:environment:dev"
+    # Only one deployment of this service to banking-dev at a time, across branches and manual runs.
+    concurrency:
+      group: banking-dev-frontend
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write         # required to request the GitHub OIDC token for AWS
+    env:
+      IMAGE_TAG: ${{ needs.build-and-scan.outputs.image_tag }}
+      # DEPLOY_STARTED / PREVIOUS_REVISION are written to $GITHUB_ENV by the Helm deploy step
+    steps:
+      - name: Checkout (Helm chart and smoke test)
+        uses: actions/checkout@v4
+
+      - name: Download image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: image-${{ env.APP_NAME }}
+          path: ${{ runner.temp }}
+
+      - name: Load image
+        run: gunzip -c "${RUNNER_TEMP}/image.tar.gz" | docker load
+
+      - name: 13 AWS authentication (OIDC, no stored keys)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          role-session-name: gha-${{ github.event.repository.name }}-${{ github.run_id }}
+          role-duration-seconds: 3600
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: 13 Discover account and registry
+        run: |
+          echo "AWS identity: $(aws sts get-caller-identity --query Arn --output text)"
+          ACCOUNT="$(aws sts get-caller-identity --query Account --output text)"
+          echo "::add-mask::${ACCOUNT}"
+          echo "ECR_IMAGE=${ACCOUNT}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPOSITORY}" >> "${GITHUB_ENV}"
+
+      - name: 14 ECR repository check
+        run: |
+          MUTABILITY="$(aws ecr describe-repositories --repository-names "${ECR_REPOSITORY}" \
+            --query 'repositories[0].imageTagMutability' --output text)" \
+            || { echo "::error::ECR repository ${ECR_REPOSITORY} missing - run scripts/create-ecr-repositories.sh"; exit 1; }
+          [[ "${MUTABILITY}" == "IMMUTABLE" ]] || echo "::warning::ECR tags are MUTABLE - enable immutability"
+
+      - name: 14 ECR login
+        uses: aws-actions/amazon-ecr-login@v2
+        with:
+          mask-password: 'true'
+
+      - name: 15 Push image to ECR
+        run: |
+          docker tag "${APP_NAME}:${IMAGE_TAG}" "${ECR_IMAGE}:${IMAGE_TAG}"
+          if aws ecr describe-images --repository-name "${ECR_REPOSITORY}" --image-ids imageTag="${IMAGE_TAG}" >/dev/null 2>&1; then
+            # Re-run of this job for the same build: the immutable tag already holds this build's image.
+            echo "::notice::Tag ${IMAGE_TAG} already in ECR (job re-run) - not pushing again"
+          else
+            for attempt in 1 2 3; do
+              docker push "${ECR_IMAGE}:${IMAGE_TAG}" && break
+              [[ "${attempt}" -eq 3 ]] && exit 1
+              echo "::warning::push attempt ${attempt} failed, retrying"; sleep $((attempt * 10))
+            done
+          fi
+          DIGEST="$(aws ecr describe-images --repository-name "${ECR_REPOSITORY}" --image-ids imageTag="${IMAGE_TAG}" \
+            --query 'imageDetails[0].imageDigest' --output text)"
+          echo "Published ${ECR_REPOSITORY}:${IMAGE_TAG} (${DIGEST})" | tee -a "${GITHUB_STEP_SUMMARY}"
+
+      - name: 16 Install kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: ${{ env.KUBECTL_VERSION }}
+
+      - name: 16 Install Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: ${{ env.HELM_VERSION }}
+
+      - name: 16 EKS authentication (temporary kubeconfig)
+        run: |
+          umask 077
+          KUBECONFIG="${RUNNER_TEMP}/kubeconfig"
+          aws eks update-kubeconfig --name "${EKS_CLUSTER_NAME}" --region "${AWS_REGION}" \
+            --kubeconfig "${KUBECONFIG}" --alias banking-dev
+          echo "KUBECONFIG=${KUBECONFIG}" >> "${GITHUB_ENV}"
+          export KUBECONFIG
+          kubectl get namespace "${K8S_NAMESPACE}" -o name
+          # Fail fast with a clear message if Kubernetes RBAC is missing (aws/eks-access).
+          for check in "get pods" "create deployments" "patch deployments" "get secrets" "create secrets" "create pods/portforward"; do
+            # shellcheck disable=SC2086
+            if kubectl auth can-i ${check} -n "${K8S_NAMESPACE}" >/dev/null; then
+              echo "RBAC ok      : ${check}"
+            else
+              echo "::error::RBAC MISSING : ${check} in namespace ${K8S_NAMESPACE}"; exit 1
+            fi
+          done
+
+      - name: 17 Helm deploy
+        run: |
+          PREVIOUS_REVISION="$(helm history "${HELM_RELEASE}" -n "${K8S_NAMESPACE}" --max 1 -o json 2>/dev/null \
+            | jq -r '.[0].revision // empty' || true)"
+          echo "PREVIOUS_REVISION=${PREVIOUS_REVISION}" >> "${GITHUB_ENV}"
+          echo "Previous Helm revision: ${PREVIOUS_REVISION:-none (first install)}"
+          SIMULATION=()
+          case "${FAILURE_SIMULATION}" in
+            bad-readiness-probe) SIMULATION=(--set readinessProbe.path=/simulated-broken-probe --timeout 3m) ;;  # Pods never Ready
+            empty-dataset)       SIMULATION=(--set-string config.BANKING_DATA_ENABLED=false) ;;            # smoke test fails
+          esac
+          [[ "${FAILURE_SIMULATION}" != "none" ]] && echo "::warning::FAILURE_SIMULATION=${FAILURE_SIMULATION} - this deployment is EXPECTED to fail"
+          VALUES=(-f "${HELM_CHART_DIR}/values.yaml" -f "${HELM_CHART_DIR}/values-dev.yaml")
+          IMAGE=(--set image.repository="${ECR_IMAGE}" --set-string image.tag="${IMAGE_TAG}")
+          helm lint "${HELM_CHART_DIR}" "${VALUES[@]}" "${IMAGE[@]}"
+          helm template "${HELM_RELEASE}" "${HELM_CHART_DIR}" -n "${K8S_NAMESPACE}" "${VALUES[@]}" "${IMAGE[@]}" >/dev/null
+          echo "DEPLOY_STARTED=true" >> "${GITHUB_ENV}"
+          helm upgrade --install "${HELM_RELEASE}" "${HELM_CHART_DIR}" \
+            --namespace "${K8S_NAMESPACE}" "${VALUES[@]}" "${IMAGE[@]}" \
+            --set-string build.number="${GITHUB_RUN_NUMBER}" \
+            --set-string build.gitCommit="${GITHUB_SHA::7}" \
+            --history-max 10 --wait --timeout 6m \
+            "${SIMULATION[@]}" \
+            --description "GitHub Actions ${GITHUB_REPOSITORY} run ${GITHUB_RUN_NUMBER} commit ${GITHUB_SHA::7}"
+          helm history "${HELM_RELEASE}" -n "${K8S_NAMESPACE}" --max 3
+
+      - name: 18 Rollout validation
+        run: |
+          kubectl -n "${K8S_NAMESPACE}" rollout status "deployment/${APP_NAME}" --timeout=300s
+          RUNNING_IMAGE="$(kubectl -n "${K8S_NAMESPACE}" get deployment "${APP_NAME}" \
+            -o jsonpath='{.spec.template.spec.containers[0].image}')"
+          [[ "${RUNNING_IMAGE}" == "${ECR_IMAGE}:${IMAGE_TAG}" ]] \
+            || { echo "::error::Deployed image ${RUNNING_IMAGE} != expected ${ECR_IMAGE}:${IMAGE_TAG}"; exit 1; }
+          DESIRED="$(kubectl -n "${K8S_NAMESPACE}" get deployment "${APP_NAME}" -o jsonpath='{.spec.replicas}')"
+          READY="$(kubectl -n "${K8S_NAMESPACE}" get deployment "${APP_NAME}" -o jsonpath='{.status.readyReplicas}')"
+          [[ "${READY:-0}" -ge "${DESIRED}" ]] || { echo "::error::Ready replicas ${READY:-0}/${DESIRED}"; exit 1; }
+          ENDPOINTS="$(kubectl -n "${K8S_NAMESPACE}" get endpoints "${APP_NAME}" -o jsonpath='{.subsets[*].addresses[*].ip}')"
+          [[ -n "${ENDPOINTS}" ]] || { echo "::error::Service ${APP_NAME} has no ready endpoints"; exit 1; }
+          kubectl -n "${K8S_NAMESPACE}" get pods -l "app.kubernetes.io/name=${APP_NAME}" -o wide
+
+      - name: 19 Smoke test
+        run: |
+          bash scripts/smoke-test.sh --app "${APP_NAME}" --namespace "${K8S_NAMESPACE}"
+          if [[ "${RUN_HELM_TEST}" == "true" ]]; then
+            helm test "${HELM_RELEASE}" -n "${K8S_NAMESPACE}" --logs --timeout 3m
+          fi
+
+      - name: 20 Rollback on failure
+        if: failure() && env.DEPLOY_STARTED == 'true' && env.ROLLBACK_ON_FAILURE == 'true'
+        run: |
+          if [[ -n "${PREVIOUS_REVISION:-}" ]]; then
+            echo "::warning::Rolling back ${HELM_RELEASE} to revision ${PREVIOUS_REVISION}"
+            helm rollback "${HELM_RELEASE}" "${PREVIOUS_REVISION}" -n "${K8S_NAMESPACE}" --wait --timeout 5m
+            kubectl -n "${K8S_NAMESPACE}" rollout status "deployment/${APP_NAME}" --timeout=300s
+            helm history "${HELM_RELEASE}" -n "${K8S_NAMESPACE}" --max 5
+            echo "ROLLED BACK ${HELM_RELEASE} to revision ${PREVIOUS_REVISION}" >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "::warning::First installation failed - nothing to roll back to. Release left for diagnosis."
+            helm status "${HELM_RELEASE}" -n "${K8S_NAMESPACE}" || true
+          fi
+
+      - name: 22 Cleanup (credentials, kubeconfig, images)
+        if: always()
+        run: |
+          if [[ -n "${ECR_IMAGE:-}" ]]; then docker logout "${ECR_IMAGE%%/*}" >/dev/null 2>&1 || true; fi
+          docker image rm -f "${APP_NAME}:${IMAGE_TAG}" "${ECR_IMAGE:-none}:${IMAGE_TAG}" >/dev/null 2>&1 || true
+          rm -f "${RUNNER_TEMP}/kubeconfig" "${RUNNER_TEMP}/image.tar.gz"
+          echo "Temporary credentials and images removed"
+
+  # ===================================================================================
+  notify:
+    name: 21 Build status notification
+    needs: [build-and-scan, deploy]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Summary and optional Slack notification
+        env:
+          BUILD_RESULT: ${{ needs.build-and-scan.result }}
+          DEPLOY_RESULT: ${{ needs.deploy.result }}
+          IMAGE_TAG: ${{ needs.build-and-scan.outputs.image_tag }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          SUMMARY="${APP_NAME}: build=${BUILD_RESULT} deploy=${DEPLOY_RESULT} image=${IMAGE_TAG:-n/a} commit=${GITHUB_SHA::7}"
+          {
+            echo "## Pipeline result"
+            echo "| Job | Result |"; echo "|---|---|"
+            echo "| Build, test and security gates | ${BUILD_RESULT} |"
+            echo "| Publish and deploy to DEV | ${DEPLOY_RESULT} |"
+            echo; echo "Image tag: \`${IMAGE_TAG:-n/a}\` - [run details](${RUN_URL})"
+          } >> "${GITHUB_STEP_SUMMARY}"
+          echo "NOTIFICATION: ${SUMMARY}"
+          if [[ -n "${SLACK_WEBHOOK_URL}" ]]; then
+            curl -fsS -X POST -H 'Content-Type: application/json' \
+              -d "{\"text\":\"[banking-dev] ${SUMMARY} ${RUN_URL}\"}" "${SLACK_WEBHOOK_URL}" \
+              || echo "::warning::Slack notification failed"
+          fi

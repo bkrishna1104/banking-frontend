@@ -1,0 +1,30 @@
+# =====================================================================================
+# Banking Frontend - DEV environment overrides (namespace banking-dev)
+# Helm merges maps key-by-key, but `config` is repeated in full here so the DEV
+# configuration can be read in one place.
+# =====================================================================================
+environment: dev
+replicaCount: 1
+
+config:
+  BANKING_ENVIRONMENT: "DEV"
+  APP_VERSION: "{{ .Values.image.tag }}"
+  CUSTOMER_API_UPSTREAM: "customer-api.{{ .Release.Namespace }}.svc.cluster.local:8081"
+  ACCOUNT_API_UPSTREAM: "account-api.{{ .Release.Namespace }}.svc.cluster.local:8082"
+  TRANSACTION_API_UPSTREAM: "transaction-api.{{ .Release.Namespace }}.svc.cluster.local:8083"
+
+resources:
+  requests:
+    cpu: 25m
+    memory: 32Mi
+  limits:
+    cpu: 200m
+    memory: 128Mi
+
+# Optional features stay off in the shared classroom cluster; enable per lab.
+autoscaling:
+  enabled: false
+podDisruptionBudget:
+  enabled: false
+networkPolicy:
+  enabled: false
